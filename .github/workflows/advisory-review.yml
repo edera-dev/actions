@@ -37,14 +37,22 @@ on:
         description: 'Workspace for the federated token.'
         type: string
         default: ''
+      # The three files below are read from the pull request's base commit,
+      # so a pull request cannot change the instructions its own review runs
+      # under. Left empty, each input means its default path, and a file
+      # missing there gets the shared default. A path a caller sets must exist.
       focus:
-        description: 'This repository''s review focus.'
+        description: 'This repository''s review focus. Sections it leaves out take the shared default. Empty means .github/review/focus.md.'
         type: string
-        default: .github/review/focus.md
+        default: ''
       test-layers:
-        description: 'Where this repository''s checks live and what runs on a pull request.'
+        description: 'Where this repository''s checks live and what runs on a pull request. Empty means .github/review/test-layers.md.'
         type: string
-        default: .github/review/test-layers.md
+        default: ''
+      instructions:
+        description: 'Free-form review instructions this repository adds to both checks. Empty means .github/review/instructions.md.'
+        type: string
+        default: ''
 
 permissions: {}
 
@@ -186,13 +194,39 @@ jobs:
           DIR: ${{ steps.self.outputs.dir }}
           FOCUS: ${{ inputs.focus }}
           TEST_LAYERS: ${{ inputs.test-layers }}
+          INSTRUCTIONS: ${{ inputs.instructions }}
+          BASE: ${{ github.event.pull_request.base.sha }}
           REPOSITORY: ${{ github.repository }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/advisory-review/skills"
-          rm -rf "$out"
-          python3 "$DIR/assemble.py" --focus "$FOCUS" --test-layers "$TEST_LAYERS" \
+          repo="$RUNNER_TEMP/advisory-review/repo"
+          rm -rf "$out" "$repo"
+          mkdir -p "$repo"
+          args=()
+          echo "### Review files" >>"$GITHUB_STEP_SUMMARY"
+          # take <option> <path the caller set> <default path>: pass the file as
+          # it is on the base commit. A missing file at the default path leaves
+          # the option out, so the shared default applies. A missing file at a
+          # path the caller set is a broken caller.
+          take() {
+            local path=${2:-$3}
+            if git cat-file -e "$BASE:$path" 2>/dev/null; then
+              git show "$BASE:$path" >"$repo/$1"
+              args+=("--$1" "$repo/$1")
+              echo "- $1: \`$path\` from the base commit" >>"$GITHUB_STEP_SUMMARY"
+            elif [ -n "$2" ]; then
+              echo "::error::The caller sets $1 to $path, which is not on the base commit."
+              exit 1
+            else
+              echo "- $1: shared default (no \`$path\` on the base commit)" >>"$GITHUB_STEP_SUMMARY"
+            fi
+          }
+          take focus "$FOCUS" .github/review/focus.md
+          take test-layers "$TEST_LAYERS" .github/review/test-layers.md
+          take instructions "$INSTRUCTIONS" .github/review/instructions.md
+          python3 "$DIR/assemble.py" "${args[@]}" \
             --out "$out" --var "REPOSITORY=$REPOSITORY" --var "DEFAULT_BRANCH=$DEFAULT_BRANCH"
           echo "dir=$out" >> "$GITHUB_OUTPUT"
 
@@ -291,6 +325,12 @@ jobs:
           anthropic_service_account_id: '${{ steps.plan.outputs.svc }}'
           anthropic_workspace_id:       '${{ steps.plan.outputs.ws }}'
           prompt: ${{ steps.prompt.outputs.prompt }}
+          # The checkout is the pull request's head. The action restores the
+          # root configuration files from the base branch, but not instruction
+          # files in subdirectories, which the session loads from the head when
+          # it reads files there. --setting-sources user loads no project files
+          # at all, so a pull request cannot add instructions its own review
+          # follows.
           claude_args: |
             --max-turns 150
             --model claude-opus-5-5
@@ -298,6 +338,7 @@ jobs:
             --add-dir ${{ runner.temp }}/advisory-review
             --allowedTools "${{ steps.prompt.outputs.tools }}"
             --disallowedTools "WebFetch,WebSearch"
+            --setting-sources user
 
       # section: the model wrote a section to publish.
       # unfinished: the review was set up to run and produced nothing, so the
@@ -331,7 +372,7 @@ jobs:
               none) echo "The review did not run: \`PR_REVIEW_FEDERATION_RULE_ID\`, \`PR_REVIEW_ORGANIZATION_ID\`, \`PR_REVIEW_SERVICE_ACCOUNT_ID\` and \`PR_REVIEW_WORKSPACE_ID\` are not all set as variables on this repository." ;;
               unfinished)
                 if [ "$SELF" != success ]; then echo "**The review files could not be fetched.** The \`Fetch the review files\` step log has the cause."
-                elif [ "$SKILLS" != success ]; then echo "**The skills could not be assembled.** The focus file is probably missing a section or has one no template uses; the \`Assemble the skills\` step log names it."
+                elif [ "$SKILLS" != success ]; then echo "**The skills could not be assembled.** A review file the caller names is missing from the base commit, the focus file has a section no template uses or an empty one, or the instructions file is empty. The \`Assemble the skills\` step log names which."
                 else echo "**The review started but did not write its section** (model step: \`$MODEL\`, conclusion: \`${CONCLUSION:-none}\`). Hitting \`--max-turns\` looks like this, and so does an API failure. The \`Review\` step log has the cause."
                 fi ;;
             esac

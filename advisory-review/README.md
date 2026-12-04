@@ -38,6 +38,13 @@ A reusable workflow gets none of its own repository's files, so both jobs read
 `job_workflow_ref` from their identity token and fetch `advisory-review/` from
 exactly the commit they were called at.
 
+The repository's own review files (the focus file, the test-layers file and
+the instructions file) are read from the pull request's base commit, not from
+its head, and the model session loads no project instruction, settings or
+hook files from the checkout. A pull request that edits any of them is
+reviewed under the versions it started from, so it cannot rewrite the
+instructions its own review follows.
+
 The review is skipped for fork pull requests, drafts, and events a bot
 triggered. If the review was set up to run and produced nothing, the section
 says so and links the run log; if the repository has not set the identifiers,
@@ -83,9 +90,22 @@ nothing is posted at all.
    Pin the workflow to a commit, as for any other action here. Set `branches`
    to where pull requests in that repository actually land.
 
-2. Add `.github/review/focus.md` and `.github/review/test-layers.md`, which say
-   what matters in that repository. The easiest start is another repository's
-   pair.
+2. Say what matters in that repository. All three files are optional, and a
+   repository that adds none gets a generic review:
+
+   - `.github/review/instructions.md`, free-form instructions both checks
+     apply on top of the shared method: what to look for, what is out of
+     scope, how to write, and anything a tool reads from the review. This is
+     the simplest place to start.
+   - `.github/review/test-layers.md`, where the repository's checks live and
+     what runs on a pull request.
+   - `.github/review/focus.md`, which replaces the shared method's examples
+     and lists section by section. See below.
+
+   The `instructions`, `test-layers` and `focus` inputs change these paths. A
+   path set there must exist on the base commit, or the check posts a note
+   that it did not finish. The step summary of each run lists which files it
+   used.
 
 3. Set the four `PR_REVIEW_*` variables on the repository. The federation rule
    and service account are per repository; the organization and workspace are
@@ -93,8 +113,9 @@ nothing is posted at all.
 
 ## The focus file
 
-The review method is fixed and lives in `templates/`. Everything specific to a
-repository goes in its focus file, as named sections:
+The review method is fixed and lives in `templates/`. Its repository-specific
+parts are named sections, and `templates/focus-defaults.md` gives each one a
+generic value. A focus file overrides any of them:
 
 ```markdown
 <!-- focus: INTRO -->
@@ -105,10 +126,11 @@ What this repository is and why a defect in it matters.
 ...
 ```
 
-A section runs from its marker to the next one. The templates fix the names;
-`FORK_SCOPE` is optional and every other section is required. A missing
-section, an empty one, or one no template uses fails the run with its name,
-rather than dropping out of the review unnoticed.
+A section runs from its marker to the next one. The templates fix the names.
+A section the focus file leaves out takes its default, except `FORK_SCOPE`,
+which has none and is left out. An empty section, or one no template uses,
+fails the run with its name, rather than leaving the default in place
+unnoticed.
 
 To see exactly what the model will be given for a repository:
 
@@ -116,8 +138,11 @@ To see exactly what the model will be given for a repository:
 python3 advisory-review/assemble.py \
   --focus ../other-repo/.github/review/focus.md \
   --test-layers ../other-repo/.github/review/test-layers.md \
+  --instructions ../other-repo/.github/review/instructions.md \
   --out /tmp/skills --var REPOSITORY=edera-dev/other-repo --var DEFAULT_BRANCH=main
 ```
+
+Leave out the option for any file the repository does not have.
 
 ## Tests
 
@@ -125,6 +150,8 @@ python3 advisory-review/assemble.py \
 
 - `post-pr-review.test.sh` drives the publisher against a fake `gh`.
 - `assemble.test.sh` builds the skills from a fixture generated from the
-  templates, and from this repository's own focus file.
+  templates, from the defaults alone, with an instructions file, and from this
+  repository's own focus file.
 - `workflow.test.sh` asserts the workflow's permissions, gates, tool
-  allowlist and failure handling.
+  allowlist and failure handling, and runs the step that reads a repository's
+  review files against a repository whose base commit and checkout differ.

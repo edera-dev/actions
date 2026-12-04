@@ -6,6 +6,8 @@ The job is not to judge whether a PR has "enough tests". It is to understand wha
 
 Nothing here blocks a merge. The review is comment-only, and every line of it is the author's to act on or ignore.
 
+@@REPO_INSTRUCTIONS@@
+
 ## How to work
 
 ### 1. Understand the change

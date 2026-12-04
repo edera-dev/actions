@@ -7,8 +7,9 @@ where checks live and what runs on a pull request.
 
 Each section starts at its `<!-- focus: NAME -->` line and runs to the next
 one. The templates under `advisory-review/templates/` in `edera-dev/actions`
-fix the names and show where each section lands. `FORK_SCOPE` is optional;
-every other section is required, and a name no template uses fails the run.
+fix the names and show where each section lands. A section left out takes the
+value in `advisory-review/templates/focus-defaults.md`, and a name no template
+uses fails the run.
 
 <!-- focus: INTRO -->
 These actions run inside other repositories' jobs, holding those jobs' credentials, and are consumed from the default branch. So does the shared review workflow under `advisory-review/`, which is these checks. A merge here is a deployment to every consumer at once, with no staging and no rollout. Two consequences shape the review: anything that can execute or exfiltrate is serious because it runs next to someone else's secrets, and anything that changes an input, output or default is a compatibility change even when it looks like a tidy-up.

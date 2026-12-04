@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Static checks on .github/workflows/advisory-review.yml and on the caller
-# this repository uses for its own pull requests.
+# this repository uses for its own pull requests, and a run of the step that
+# reads a repository's review files.
 #
 # These hold the boundary the whole design rests on: the job that runs the
 # model has a token that cannot write and never gets an app token, the job
@@ -157,6 +158,70 @@ while IFS= read -r name; do
   esac
   check "publish step '$name' is continue-on-error" step_has publish "$name" 'continue-on-error: true'
 done < <(steps_of publish)
+
+echo "# a pull request cannot change the instructions its own review runs under"
+check "the model session loads no project instruction, settings or hook files from the checkout" \
+  step_matches review Review '^ +--setting-sources user$'
+check "the assembler reads the base commit" \
+  step_matches review 'Assemble the skills' '^ +BASE: \$\{\{ github\.event\.pull_request\.base\.sha \}\}$'
+# shellcheck disable=SC2016  # the pattern is the workflow's own shell text
+check "each repository file is taken from it" step_has review 'Assemble the skills' 'git show "$BASE:$path"'
+# shellcheck disable=SC2016  # the patterns are the workflow's own shell text
+for pair in 'focus "$FOCUS" .github/review/focus.md' \
+  'test-layers "$TEST_LAYERS" .github/review/test-layers.md' \
+  'instructions "$INSTRUCTIONS" .github/review/instructions.md'; do
+  check "the ${pair%% *} file goes through it, with its default path" \
+    step_has review 'Assemble the skills' "take $pair"
+done
+# shellcheck disable=SC2016  # the pattern is the workflow's own shell text
+check "and the assembler gets only what was taken" \
+  step_has review 'Assemble the skills' 'python3 "$DIR/assemble.py" "${args[@]}"'
+
+echo "# the assemble step, run against a repository"
+# The step's own script, run in a repository whose base commit and working
+# tree disagree, the way a pull request's checkout does.
+SANDBOX=$(mktemp -d)
+trap 'rm -rf "$SANDBOX"' EXIT
+assemble_script=$(step review 'Assemble the skills' | sed -n '/run: |/,$p' | sed '1d; s/^          //')
+sandbox_git() { git -C "$SANDBOX/repo" -c user.name=t -c user.email=t@example.com "$@"; }
+mkdir -p "$SANDBOX/repo/.github/review"
+sandbox_git init -q
+printf 'base rules\n' >"$SANDBOX/repo/.github/review/instructions.md"
+sandbox_git add -A
+sandbox_git commit -qm base
+base_sha=$(sandbox_git rev-parse HEAD)
+printf 'head rules\n' >"$SANDBOX/repo/.github/review/instructions.md"
+printf '<!-- focus: INTRO -->\nhead intro\n' >"$SANDBOX/repo/.github/review/focus.md"
+# run_assemble <name> [VAR=value...]: run the step with the inputs empty
+# unless given, writing its files under $SANDBOX/<name>.
+run_assemble() {
+  local d="$SANDBOX/$1"
+  shift
+  mkdir -p "$d"
+  : >"$d/summary"
+  : >"$d/output"
+  (cd "$SANDBOX/repo" && env RUNNER_TEMP="$d" GITHUB_STEP_SUMMARY="$d/summary" \
+    GITHUB_OUTPUT="$d/output" DIR="$DIR" BASE="$base_sha" REPOSITORY=a/b \
+    DEFAULT_BRANCH=main FOCUS= TEST_LAYERS= INSTRUCTIONS= "$@" \
+    bash -c "$assemble_script") >"$d/log" 2>&1
+}
+skills="$SANDBOX/defaults/advisory-review/skills"
+check "with the inputs empty the step succeeds" run_assemble defaults
+check "the instructions file comes from the base commit, not the checkout" \
+  grep -qx 'base rules' "$skills/references/repo-instructions.md"
+check "a focus file only the checkout has is not used" \
+  bash -c "! grep -rqF 'head intro' '$skills'"
+check "the summary says which file was used" \
+  grep -qF '.github/review/instructions.md` from the base commit' "$SANDBOX/defaults/summary"
+check "and which fell back to the shared default" \
+  grep -qF 'focus: shared default' "$SANDBOX/defaults/summary"
+assemble_fails() { ! run_assemble "$@"; }
+check "a path the caller sets that the base commit lacks fails the step" \
+  assemble_fails set-missing INSTRUCTIONS=.github/review/elsewhere.md
+check "and the error names the path" \
+  grep -qF '::error::The caller sets instructions to .github/review/elsewhere.md' "$SANDBOX/set-missing/log"
+check "a path the caller sets that the base commit has is used" \
+  run_assemble set-present INSTRUCTIONS=.github/review/instructions.md
 
 echo "# both jobs fetch the review files the same way"
 check "the two fetch steps run the same script" fetch_steps_match
