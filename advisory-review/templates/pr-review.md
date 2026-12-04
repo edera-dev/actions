@@ -2,6 +2,8 @@
 
 @@INTRO@@
 
+@@REPO_INSTRUCTIONS@@
+
 Work in this order and stop being interested past step 4:
 
 1. **Serious defects** — could this corrupt state, break a boundary, lose data, or silently not work?

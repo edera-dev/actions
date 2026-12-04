@@ -4,7 +4,8 @@
 # The fixture focus file is generated from the templates, so it always has
 # exactly the sections the templates use. This repository's own focus file is
 # assembled too, since it is a real one and nothing else checks it before a
-# review runs.
+# review runs. So is the defaults file, with no focus file at all, since that
+# is what a repository that sets nothing gets.
 #
 # Run from anywhere: bash advisory-review/tests/assemble.test.sh
 set -uo pipefail
@@ -46,10 +47,42 @@ run() {
   python3 "$ASSEMBLE" --focus "$1" --test-layers "$WORK/test-layers.md" --out "$2" \
     --var REPOSITORY=edera-dev/example --var DEFAULT_BRANCH=main
 }
+# fails <args...>: assembly with these arguments exits non-zero.
+fails() {
+  ! python3 "$ASSEMBLE" "$@" --out "$WORK/x" --var REPOSITORY=a/b --var DEFAULT_BRANCH=main 2>/dev/null
+}
+# names <word> <args...>: assembly with these arguments names the word. The
+# output is captured first, because under pipefail a pipe would report the
+# assembler's own non-zero exit.
+names() {
+  local word=$1 text
+  shift
+  text=$(python3 "$ASSEMBLE" "$@" --out "$WORK/x" --var REPOSITORY=a/b --var DEFAULT_BRANCH=main 2>&1)
+  grep -qw -- "$word" <<<"$text"
+}
 
-# Every placeholder the templates use, less the two the run supplies.
+# default_line <section>: the first line of that section's default, which
+# lands in the output verbatim when the section is not overridden.
+default_line() {
+  python3 - "$DIR/templates/focus-defaults.md" "$1" <<'EOF'
+import re, sys
+text = open(sys.argv[1]).read()
+body = re.split(r"^<!-- focus: " + sys.argv[2] + r" -->$", text, flags=re.M)[1]
+body = re.split(r"^<!-- focus: [A-Z_]+ -->$", body, flags=re.M)[0]
+print(next(line for line in body.splitlines() if line.strip()))
+EOF
+}
+# has_default <section> <dir>: the section's default text is in the output.
+has_default() {
+  local line
+  line=$(default_line "$1") || return 1
+  grep -rqF -- "$line" "$2"
+}
+
+# Every placeholder the templates use, less the two the run supplies and the
+# one assemble.py fills from the instructions file.
 sections=$(grep -ohE '@@[A-Z_]+@@' "$DIR"/templates/*.md | tr -d '@' | sort -u \
-  | grep -vxE 'REPOSITORY|DEFAULT_BRANCH')
+  | grep -vxE 'REPOSITORY|DEFAULT_BRANCH|REPO_INSTRUCTIONS')
 
 write_focus() {
   # write_focus <file> [section to leave out]
@@ -93,22 +126,67 @@ for skill in pr-review test-coverage-review; do
   done
 done
 
-echo "# FORK_SCOPE is optional and every other section is required"
+echo "# without an instructions file the skills say nothing about one"
+check "no instructions file is written" test ! -e "$out/references/repo-instructions.md"
+check "and neither skill points at one" bash -c "! grep -rqF 'repo-instructions.md' '$out'"
+
+echo "# FORK_SCOPE is optional and every other section has a default"
 write_focus "$WORK/no-fork.md" FORK_SCOPE
 check "leaving out FORK_SCOPE assembles" run "$WORK/no-fork.md" "$WORK/out-no-fork"
 check "and leaves no trace of it" bash -c "! grep -rqF 'value of FORK_SCOPE' '$WORK/out-no-fork'"
 check "and no run of blank lines where it was" no_blank_run "$WORK/out-no-fork"
 for s in INTRO SERIOUS GAP_EXAMPLE IMPACT_WORKED_EXAMPLE; do
   write_focus "$WORK/missing-$s.md" "$s"
-  check "leaving out $s fails" bash -c "! python3 '$ASSEMBLE' --focus '$WORK/missing-$s.md' --test-layers '$WORK/test-layers.md' --out '$WORK/x' --var REPOSITORY=a/b --var DEFAULT_BRANCH=main 2>/dev/null"
-  check "and names $s" bash -c "python3 '$ASSEMBLE' --focus '$WORK/missing-$s.md' --test-layers '$WORK/test-layers.md' --out '$WORK/x' --var REPOSITORY=a/b --var DEFAULT_BRANCH=main 2>&1 | grep -qw '$s'"
+  check "leaving out $s assembles" run "$WORK/missing-$s.md" "$WORK/out-missing-$s"
+  check "and takes the default for $s" has_default "$s" "$WORK/out-missing-$s"
+  check "in place of the focus file's value" \
+    bash -c "! grep -rqE 'value of $s([^A-Z_]|\$)' '$WORK/out-missing-$s'"
+  check "while every other section keeps the focus file's value" \
+    bash -c "grep -rqF 'value of SUPPLY' '$WORK/out-missing-$s' || test $s = SUPPLY"
 done
+
+echo "# a repository that sets nothing gets the defaults"
+bare="$WORK/out-bare"
+check "assembly with no focus, test-layers or instructions file succeeds" \
+  python3 "$ASSEMBLE" --out "$bare" --var REPOSITORY=a/b --var DEFAULT_BRANCH=main
+check "no placeholder is left in any output" bash -c "! grep -rqE '@@[A-Z_]+@@' '$bare'"
+for s in $sections; do
+  [ "$s" = FORK_SCOPE ] && continue
+  check "the default for $s is in the output" has_default "$s" "$bare"
+done
+check "the default test-layers file is copied in" \
+  cmp "$DIR/templates/test-layers-default.md" "$bare/test-coverage-review/references/test-layers.md"
+check "no run of blank lines is left behind" no_blank_run "$bare"
+check "every focus default is used by some template" \
+  python3 "$ASSEMBLE" --focus "$DIR/templates/focus-defaults.md" --out "$WORK/x" \
+  --var REPOSITORY=a/b --var DEFAULT_BRANCH=main
+
+echo "# an instructions file is copied in and both skills point at it"
+printf '# Our rules\n\nLook for the thing only this repository has.\n' >"$WORK/instructions.md"
+inst="$WORK/out-instructions"
+check "assembly with an instructions file succeeds" \
+  python3 "$ASSEMBLE" --instructions "$WORK/instructions.md" --out "$inst" \
+  --var REPOSITORY=a/b --var DEFAULT_BRANCH=main
+check "the file is copied as given" cmp "$WORK/instructions.md" "$inst/references/repo-instructions.md"
+for skill in pr-review test-coverage-review; do
+  # shellcheck disable=SC2016  # the backticks are literal Markdown in the pattern
+  check "$skill points at it" grep -qF '`../references/repo-instructions.md`' "$inst/$skill/SKILL.md"
+  check "and the link resolves from $skill" test -f "$inst/$skill/../references/repo-instructions.md"
+  check "$skill says it cannot change where the review goes" \
+    grep -qF 'cannot change where the review goes' "$inst/$skill/SKILL.md"
+done
+check "no run of blank lines is left behind" no_blank_run "$inst"
+printf '\n  \n' >"$WORK/blank-instructions.md"
+check "an empty instructions file fails" fails --instructions "$WORK/blank-instructions.md"
+check "a missing instructions file fails" fails --instructions "$WORK/nope.md"
 
 echo "# mistakes in a focus file fail rather than dropping out of the review"
 cp "$WORK/focus.md" "$WORK/typo.md"
 printf '\n<!-- focus: SERIUOS -->\nmisspelt\n' >>"$WORK/typo.md"
-check "a section no template uses fails" bash -c "! python3 '$ASSEMBLE' --focus '$WORK/typo.md' --test-layers '$WORK/test-layers.md' --out '$WORK/x' --var REPOSITORY=a/b --var DEFAULT_BRANCH=main 2>/dev/null"
-check "and names it" bash -c "python3 '$ASSEMBLE' --focus '$WORK/typo.md' --test-layers '$WORK/test-layers.md' --out '$WORK/x' --var REPOSITORY=a/b --var DEFAULT_BRANCH=main 2>&1 | grep -qw SERIUOS"
+check "a section no template uses fails" fails --focus "$WORK/typo.md"
+check "and names it" names SERIUOS --focus "$WORK/typo.md"
+printf '\n<!-- focus: REPO_INSTRUCTIONS -->\nsmuggled\n' >"$WORK/slot.md"
+check "a focus file cannot set the instructions slot" fails --focus "$WORK/slot.md"
 cp "$WORK/focus.md" "$WORK/dup.md"
 printf '\n<!-- focus: INTRO -->\nagain\n' >>"$WORK/dup.md"
 check "a section given twice fails" bash -c "! python3 '$ASSEMBLE' --focus '$WORK/dup.md' --test-layers '$WORK/test-layers.md' --out '$WORK/x' --var REPOSITORY=a/b --var DEFAULT_BRANCH=main 2>/dev/null"
