@@ -191,8 +191,9 @@ runs:
         done <<< "${TAGS}"
         [ "${#tag_args[@]}" -gt 0 ] || { echo "::error::docker/metadata produced no tags"; exit 1; }
 
+        metadata="${RUNNER_TEMP}/manifest-metadata.json"
         for i in 1 2 3; do
-          if docker buildx imagetools create "${tag_args[@]}" "${sources[@]}"; then
+          if docker buildx imagetools create --metadata-file "${metadata}" "${tag_args[@]}" "${sources[@]}"; then
             break
           fi
           [ "${i}" -eq 3 ] && exit 1
@@ -200,10 +201,9 @@ runs:
           sleep 15
         done
 
-        # The manifest list hash is the same across every repository, so
-        # resolving it against the primary tag is enough.
-        first_tag="$(printf '%s\n' "${TAGS}" | sed '/^[[:space:]]*$/d' | head -n1 | xargs)"
-        digest="$(docker buildx imagetools inspect "${first_tag}" --format '{{json .Manifest}}' | jq -r '.digest')"
+        # The manifest list hash is the same across every repository. Resolving
+        # it from a tag can return the tag's previous image just after a push.
+        digest="$(jq -r '."containerimage.descriptor".digest // empty' "${metadata}")"
         : "${digest:?manifest list digest resolution failed}"
         echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
 
